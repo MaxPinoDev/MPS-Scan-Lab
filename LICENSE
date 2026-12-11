@@ -1,0 +1,31 @@
+Licencia pública de MPS Scan Lab (uso no comercial)
+====================================================
+
+Copyright (c) 2026 — Autor de MPS Scan Lab (MaxPinoDev en GitHub)
+
+1. Se permite a cualquier persona usar, copiar, modificar y distribuir este
+   software y su código fuente, total o parcialmente, con fines PERSONALES,
+   EDUCATIVOS, DE INVESTIGACIÓN o INTERNOS DE ORGANIZACIÓN, sin cargo alguno.
+
+2. Está PROHIBIDO vender, arrendar, sublicenciar u obtener un cobro directo
+   por este software o por trabajos derivados de él. También está prohibida
+   su inclusión como componente de pago en productos de terceros.
+
+3. Toda redistribución (tal cual o modificada) debe incluir este texto de
+   licencia y mencionar la autoría original del proyecto.
+
+4. Este software NO contiene código, bibliotecas ni recursos de terceros con
+   derechos reservados: se comunica únicamente con el escáner a través de la
+   interfaz estándar WIA (Windows Image Acquisition) del propio sistema
+   operativo. No está afiliado a, respaldado por, ni derivado del software de
+   Brother Industries, Ltd. "Brother" y "iPrint&Scan" son marcas de sus
+   respectivos titulares; este proyecto se limita a mencionarlas de forma
+   descriptiva (compatibilidad).
+
+5. EL SOFTWARE SE ENTREGA "TAL CUAL", SIN GARANTÍA DE NINGÚN TIPO, EXPRESA O
+   IMPLÍCITA, INCLUIDAS LAS GARANTÍAS DE COMERCIALIZACIÓN, ADECUACIÓN PARA UN
+   FIN DETERMINADO Y NO VULNERACIÓN DE DERECHOS. EN NINGÚN CASO EL AUTOR SERÁ
+   RESPONSABLE POR DAÑOS U OTROS PASIVOS DERIVADOS DEL USO DEL SOFTWARE.
+
+Al usar, copiar o distribuir este software, usted acepta los términos de esta
+licencia.

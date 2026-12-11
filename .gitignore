@@ -1,0 +1,15 @@
+# Salida de compilación
+bin/
+obj/
+
+# Archivos locales de Visual Studio / editor
+.vs/
+*.user
+*.suo
+
+# Ajustes locales generados en tiempo de ejecución
+mpsscanlab.ini
+
+# Logs y volcados temporales
+*.log
+%TEMP%/
