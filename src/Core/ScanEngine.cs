@@ -19,6 +19,17 @@ namespace PrintLabScan.Core
         private Dispatcher _dispatcher;
         private readonly object _lock = new object();
 
+        /// <summary>Ticks (DateTime.UtcNow) del último dato recibido del escáner.
+        /// 0 = sin actividad aún. Se actualiza con Interlocked (hilo STA → pool).</summary>
+        private long _ultimoProgresoTicks;
+
+        /// <summary>Piso del plazo del vigilante para operaciones sin estimado
+        /// (conexión, etc.). IMPORTANTE: este driver entrega los datos TODOS AL
+        /// FINAL del barrido mecánico — un escaneo legítimo de 1200 dpi tarda
+        /// minutos sin emitir nada —, por eso el plazo se calcula a partir del
+        /// tiempo estimado de la operación y nunca de un valor fijo corto.</summary>
+        private const double MsPisoVigilante = 60_000;
+
         public event Action<string> Estado;
 
         /// <summary>
@@ -76,6 +87,95 @@ namespace PrintLabScan.Core
             return resultado;
         }
 
+        /// <summary>
+        /// Vigilante (watchdog): corre la operación con un plazo basado en su
+        /// duración esperada (segundosEstimados × 1,6 + 40 s, piso 60 s). No
+        /// agrega carga: solo una espera con Task.WhenAny. Si el plazo se agota
+        /// sin NINGÚN dato, reconstruye el canal WIA (hilo STA nuevo +
+        /// reconexión) y reintenta UNA vez con el plazo duplicado. Si tampoco
+        /// responde, lanza un error claro — la app nunca queda colgada y no se
+        /// pierden las páginas ya escaneadas.
+        /// </summary>
+        private async Task<T> ConVigilanteAsync<T>(string nombre, Func<Task<T>> operacion, double segundosEstimados)
+        {
+            double msPlazo = Math.Max(MsPisoVigilante, segundosEstimados * 1600 + 40_000);
+            for (int intento = 1; ; intento++)
+            {
+                var tarea = operacion();
+                while (true)
+                {
+                    var fin = await Task.WhenAny(tarea, Task.Delay(3000));
+                    if (fin == tarea) return await tarea;
+                    long ultimo = System.Threading.Interlocked.Read(ref _ultimoProgresoTicks);
+                    long edadMs = (DateTime.UtcNow.Ticks - ultimo) / TimeSpan.TicksPerMillisecond;
+                    if (ultimo != 0 && edadMs < msPlazo) continue; // sigue llegando data
+                    if (ultimo == 0 && (DateTime.UtcNow - _inicioOperacionUtc).TotalMilliseconds < msPlazo) continue;
+                    break; // atascada
+                }
+
+                WiaBackend.Log(nombre + ": sin respuesta durante " + (msPlazo / 1000) +
+                    " s (intento " + intento + "); reconstruyendo la conexión WIA…");
+                RecrearHilo();
+
+                if (intento >= 2)
+                    throw new COMEscaneo("El escáner no responde. Revise el cable USB o la conexión Wi-Fi " +
+                        "y pruebe de nuevo; si persiste, reinicie la app (las páginas ya escaneadas se conservan).");
+
+                Notificar(nombre + ": el escáner no respondió; reconectando automáticamente…");
+                await ReconectarInternoAsync();
+                _inicioOperacionUtc = DateTime.UtcNow;
+                msPlazo *= 2; // el reintento merece el doble de paciencia
+            }
+        }
+
+        private DateTime _inicioOperacionUtc = DateTime.UtcNow;
+
+        /// <summary>
+        /// Descarta el hilo STA atascado y su backend. El hilo viejo queda
+        /// abandonado (es de fondo; no puede abortarse de forma segura mientras
+        /// está dentro de una llamada COM): si la llamada llega a desatascarse,
+        /// el hilo termina solo. El canal nuevo se crea bajo demanda.
+        /// </summary>
+        private void RecrearHilo()
+        {
+            lock (_lock)
+            {
+                try { _dispatcher?.InvokeShutdown(); } catch { }
+                _hiloSta = null;
+                _dispatcher = null;
+                _backend = null; // sus objetos COM vivían en el hilo abandonado
+            }
+        }
+
+        /// <summary>Reconecta al último dispositivo en un canal WIA nuevo.
+        /// Con plazo propio (20 s): si el servicio WIA (StiSvc) está caído o el
+        /// driver no contesta, descarta el canal y falla con un mensaje claro —
+        /// la reconexión NUNCA puede quedarse bloqueada, porque es la red de
+        /// seguridad del propio watchdog.</summary>
+        private async Task ReconectarInternoAsync()
+        {
+            var info = _dispositivo;
+            if (info == null)
+                throw new COMEscaneo("El escáner no responde y no hay un dispositivo para reconectar. " +
+                    "Seleccione el escáner en la barra superior.");
+            var tarea = Task.Run(() => EnSta<object>(() =>
+            {
+                _backend = new WiaBackend();
+                _backend.Conectar(info);
+                return null;
+            }));
+            var fin = await Task.WhenAny(tarea, Task.Delay(20_000));
+            if (fin != tarea)
+            {
+                RecrearHilo(); // descarta el canal atascado y sus objetos COM
+                throw new COMEscaneo("No pude reconectar al escáner (el servicio de escaneo de Windows " +
+                    "no responde). Reinicie la app; si persiste, reinicie el escáner o la PC. " +
+                    "Las páginas ya escaneadas se conservan.");
+            }
+            await tarea;
+            Notificar("Reconectado a " + info.Nombre);
+        }
+
         public List<InfoDispositivo> ListarDispositivos()
         {
             return EnSta(() =>
@@ -88,22 +188,30 @@ namespace PrintLabScan.Core
         }
 
         /// <summary>
-        /// Conecta al dispositivo indicado (en el hilo STA persistente).
+        /// Conecta al dispositivo indicado (en el hilo STA persistente),
+        /// vigilado por el watchdog: si el driver se atasca, reconstruye el
+        /// canal y reintenta una vez antes de fallar.
         /// </summary>
         public Task ConectarAsync(InfoDispositivo info)
         {
-            return Task.Run(() =>
+            _inicioOperacionUtc = DateTime.UtcNow;
+            _ultimoProgresoTicks = 0;
+            return ConVigilanteAsync<object>("Conexión", async () =>
             {
-                EnSta<object>(() =>
+                await Task.Run(() =>
                 {
-                    _backend?.Dispose();
-                    _backend = new WiaBackend();
-                    _backend.Conectar(info);
-                    _dispositivo = info;
-                    return null;
+                    EnSta<object>(() =>
+                    {
+                        _dispositivo = info; // queda listo por si el watchdog reconecta
+                        _backend?.Dispose();
+                        _backend = new WiaBackend();
+                        _backend.Conectar(info);
+                        return null;
+                    });
                 });
                 Notificar("Conectado a " + info.Nombre);
-            });
+                return null;
+            }, 0);
         }
 
         public class ResultadoEscaneo
@@ -115,11 +223,15 @@ namespace PrintLabScan.Core
         }
 
         /// <summary>
-        /// Escanea una página con la configuración dada.
+        /// Escanea una página con la configuración dada, vigilado por el
+        /// watchdog. segundosEstimados = duración esperada (el mismo cálculo de
+        /// la barra de progreso); de ahí sale el plazo antes de reconectar.
         /// </summary>
-        public Task<ResultadoEscaneo> EscanearAsync(int dpi, ColorMode modo, NormRect? areaNormalizada)
+        public Task<ResultadoEscaneo> EscanearAsync(int dpi, ColorMode modo, NormRect? areaNormalizada, double segundosEstimados = 0)
         {
-            return Task.Run(() =>
+            _inicioOperacionUtc = DateTime.UtcNow;
+            _ultimoProgresoTicks = 0;
+            return ConVigilanteAsync<ResultadoEscaneo>("Escaneo", () => Task.Run(() =>
             {
                 Notificar("Escaneando…");
                 var res = EnSta(() =>
@@ -130,10 +242,15 @@ namespace PrintLabScan.Core
                     try
                     {
                         // Camino progresivo (por bandas): imagen en vivo mientras el
-                        // carro escanea. Notifica copias de los datos ya recibidos.
+                        // carro escanea. Notifica copias de los datos ya recibidos y
+                        // reinicia el reloj del watchdog con cada dato.
                         var alProgreso = ProgresoVivo;
                         jpeg = _backend.EscanearProgresivo(alProgreso != null
-                            ? (a, h, bpp, td, filas, datos) => alProgreso(a, h, bpp, td, filas, datos)
+                            ? (a, h, bpp, td, filas, datos) =>
+                            {
+                                System.Threading.Interlocked.Exchange(ref _ultimoProgresoTicks, DateTime.UtcNow.Ticks);
+                                alProgreso(a, h, bpp, td, filas, datos);
+                            }
                             : (Action<int, int, int, bool, int, byte[]>)null);
                     }
                     catch (Exception ex)
@@ -146,7 +263,7 @@ namespace PrintLabScan.Core
                 });
                 Notificar("Página escaneada.");
                 return res;
-            });
+            }), segundosEstimados);
         }
 
         public CapacidadesEscaneo ObtenerCapacidades()

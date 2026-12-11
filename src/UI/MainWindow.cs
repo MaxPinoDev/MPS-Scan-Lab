@@ -40,6 +40,9 @@ namespace PrintLabScan.UI
         private ListBox _listaPaginas;
         private TextBlock _status;
         private ProgressBar _progreso;
+        private System.Windows.Threading.DispatcherTimer _timerProgreso;
+        private DateTime _inicioProgreso;
+        private double _segundosEsperados = 10;
         private Button _btnEscanear;
         private Button _btnVistaPrevia;
         private TextBlock _infoArea;
@@ -198,27 +201,35 @@ namespace PrintLabScan.UI
                 BorderThickness = new Thickness(0, 1, 0, 0),
                 Padding = new Thickness(14, 6, 14, 6)
             };
-            var panelEstado = new DockPanel();
+            var panelEstado = new DockPanel { LastChildFill = true };
+            // Barra de progreso real: ocupa desde el texto de estado hasta el
+            // borde derecho de la ventana; el avance lo maneja el reloj de
+            // estimación (calibrado por dpi/área) y termina en 100 % al terminar.
             _progreso = new ProgressBar
             {
-                Width = 160,
-                Height = 10,
-                IsIndeterminate = true,
+                Height = 8,
+                Minimum = 0,
+                Maximum = 100,
+                Margin = new Thickness(14, 0, 2, 0),
+                Background = new SolidColorBrush(Color.FromRgb(0xDD, 0xDD, 0xE2)),
                 Visibility = Visibility.Collapsed
             };
-            DockPanel.SetDock(_progreso, Dock.Right);
-            panelEstado.Children.Add(_progreso);
             _status = new TextBlock
             {
                 Text = "Listo.",
                 VerticalAlignment = VerticalAlignment.Center,
                 Foreground = new SolidColorBrush(Color.FromRgb(0x3C, 0x3C, 0x43))
             };
+            DockPanel.SetDock(_status, Dock.Left);
             panelEstado.Children.Add(_status);
+            panelEstado.Children.Add(_progreso); // último hijo: llena el resto
             barraEstado.Child = panelEstado;
             Grid.SetColumnSpan(barraEstado, 2);
             Grid.SetRow(barraEstado, 1);
             raiz.Children.Add(barraEstado);
+
+            _timerProgreso = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+            _timerProgreso.Tick += (_, __) => AvanzarProgresoEstimado();
 
             _motor.Estado += m => Dispatcher.BeginInvoke(() => _status.Text = m);
             _motor.ProgresoVivo += (a, h, bpp, td, filas, datos) =>
@@ -783,9 +794,11 @@ namespace PrintLabScan.UI
             try
             {
                 Ocupado(true, "Escaneando vista previa…");
-                _bmpViva = null; _vivoAncho = -1; _vivoAlto = -1; // reinicia la vista en vivo
                 int dpiPreview = DpiVistaPreviaSeleccionada();
-                var r = await _motor.EscanearAsync(dpiPreview, ColorMode.Color, null);
+                double segPrev = EstimarSegundosEscaneo(dpiPreview, 8.5, 11.69);
+                ProgresoEsperado(segPrev);
+                _bmpViva = null; _vivoAncho = -1; _vivoAlto = -1; // reinicia la vista en vivo
+                var r = await _motor.EscanearAsync(dpiPreview, ColorMode.Color, null, segPrev);
                 var bmp = ImageService.Decodificar(r.Jpeg);
                 _bitmapVistaPrevia = bmp;
                 _baseVista = NormRect.Full; // la vista previa siempre es la cama completa
@@ -796,6 +809,7 @@ namespace PrintLabScan.UI
             }
             catch (Exception ex)
             {
+                Ocupado(false, ""); // restaurar la barra ANTES de mostrar el aviso
                 Estado(ex.Message);
                 MessageBox.Show(this, ex.Message, "Vista previa", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
@@ -829,6 +843,9 @@ namespace PrintLabScan.UI
                 // Oficio: documento más grande que el cristal → 2 pasadas + unión.
                 if (_chkOficio.IsChecked == true)
                 {
+                    // Mientras se muestra la advertencia no hay escaneo: la barra
+                    // no debe avanzar (se reactiva en cada pasada real).
+                    PausarProgreso();
                     await EscanearOficioAsync(dpi, modo);
                     return;
                 }
@@ -840,7 +857,10 @@ namespace PrintLabScan.UI
                 bool completa = area.W >= 0.999 && area.H >= 0.999;
                 NormRect? areaParam = completa ? (NormRect?)null : area;
 
-                var r = await _motor.EscanearAsync(dpi, modo, areaParam);
+                ProgresoEsperado(EstimarSegundosEscaneo(dpi,
+                    8.5 * (completa ? 1 : area.W), 11.69 * (completa ? 1 : area.H)));
+
+                var r = await _motor.EscanearAsync(dpi, modo, areaParam, _segundosEsperados);
 
                 // La vista previa pasa a mostrar lo recién escaneado.
                 var bmpEscaneado = ImageService.Decodificar(r.Jpeg);
@@ -887,6 +907,7 @@ namespace PrintLabScan.UI
             }
             catch (Exception ex)
             {
+                Ocupado(false, ""); // restaurar la barra ANTES de mostrar el aviso
                 Estado(ex.Message);
                 MessageBox.Show(this, ex.Message, "Escaneo", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
@@ -906,14 +927,24 @@ namespace PrintLabScan.UI
         /// </summary>
         private async Task EscanearOficioAsync(int dpi, ColorMode modo)
         {
-            MessageBox.Show(this,
+            // El checkbox "Oficio" puede quedar seleccionado por error: la
+            // primera advertencia permite Cancelar para salir sin escanear.
+            var empezar = DialogoApp(
+                "Oficio 2 pasadas",
                 "OFICIO — Pasada 1 de 2\n\n" +
                 "Coloque la parte SUPERIOR del documento en el cristal (lo que sobre puede colgar afuera) " +
                 "y presione Aceptar para escanear.",
-                "Oficio 2 pasadas", MessageBoxButton.OK, MessageBoxImage.Information);
+                textoCancelar: "Cancelar");
+            if (!empezar)
+            {
+                Estado("Oficio cancelado. No se escaneó nada.");
+                return;
+            }
 
             Estado("Oficio 1/2: escaneando la parte superior…");
-            var r1 = await _motor.EscanearAsync(dpi, modo, null); // cristal completo
+            double segPasada = EstimarSegundosEscaneo(dpi, 8.5, 11.69);
+            ProgresoEsperado(segPasada);
+            var r1 = await _motor.EscanearAsync(dpi, modo, null, segPasada); // cristal completo
             var bmp1 = ImageService.Decodificar(r1.Jpeg);
             _bitmapVistaPrevia = bmp1;
             _baseVista = NormRect.Full;
@@ -921,13 +952,15 @@ namespace PrintLabScan.UI
             _lienzo.Area = NormRect.Full;
             AjustarZoomInicial();
 
-            var seguir = MessageBox.Show(this,
+            PausarProgreso(); // mientras se confirma la pasada 2 no hay escaneo
+            var seguir = DialogoApp(
+                "Oficio 2 pasadas",
                 "Parte de arriba escaneada.\n\n" +
                 "Pasada 2 de 2: deslice el documento para que el cristal muestre la parte INFERIOR que falta, " +
                 "incluyendo 2-3 cm de lo ya escaneado (que se vea un pedacito de la parte de arriba).\n\n" +
                 "Presione Aceptar para escanear, o Cancelar para conservar solo la parte de arriba.",
-                "Oficio 2 pasadas", MessageBoxButton.OKCancel, MessageBoxImage.Information);
-            if (seguir != MessageBoxResult.OK)
+                textoCancelar: "Cancelar");
+            if (!seguir)
             {
                 AgregarPagina(new ScanPage(r1.Jpeg, dpi));
                 Estado("Oficio cancelado: se guardó solo la parte superior como página.");
@@ -935,10 +968,13 @@ namespace PrintLabScan.UI
             }
 
             Estado("Oficio 2/2: escaneando la parte inferior…");
-            var r2 = await _motor.EscanearAsync(dpi, modo, null);
+            segPasada = EstimarSegundosEscaneo(dpi, 8.5, 11.69);
+            ProgresoEsperado(segPasada);
+            var r2 = await _motor.EscanearAsync(dpi, modo, null, segPasada);
             var bmp2 = ImageService.Decodificar(r2.Jpeg);
 
             Estado("Uniendo las dos partes…");
+            ProgresoEsperado(6);
             BitmapSource unida;
             try
             {
@@ -965,11 +1001,11 @@ namespace PrintLabScan.UI
                 AgregarPagina(new ScanPage(r1.Jpeg, dpi));
                 AgregarPagina(new ScanPage(r2.Jpeg, dpi));
                 Core.WiaBackend.Log("Oficio: unión falló: " + exUnion.Message);
-                MessageBox.Show(this,
+                DialogoApp(
+                    "Oficio 2 pasadas",
                     "No pude unir las partes automáticamente:\n" + exUnion.Message +
                     "\n\nLas dos partes quedaron guardadas como páginas separadas " +
-                    "(puede unirlas a mano con exportar o volver a intentar).",
-                    "Oficio 2 pasadas", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    "(puede unirlas a mano con exportar o volver a intentar).");
                 Estado("Oficio: unión falló; se guardaron las dos partes como páginas separadas.");
                 return;
             }
@@ -1464,13 +1500,174 @@ namespace PrintLabScan.UI
         private void Ocupado(bool ocupado, string mensaje)
         {
             _ocupado = ocupado;
-            _progreso.Visibility = ocupado ? Visibility.Visible : Visibility.Collapsed;
+            if (ocupado)
+            {
+                _progreso.Value = 0;
+                _progreso.Visibility = Visibility.Visible;
+                _inicioProgreso = DateTime.Now;
+                _timerProgreso.Start();
+            }
+            else
+            {
+                _timerProgreso.Stop();
+                _progreso.Value = 100;
+                _progreso.Visibility = Visibility.Collapsed;
+            }
             _btnEscanear.IsEnabled = !ocupado;
             _btnVistaPrevia.IsEnabled = !ocupado;
             if (!string.IsNullOrEmpty(mensaje)) Estado(mensaje);
         }
 
         private void Estado(string mensaje) => _status.Text = mensaje;
+
+        /// <summary>
+        /// Diálogo modal con la estética de la app: tarjeta clara con esquinas
+        /// redondeadas, título y botones estilo macOS (aceptar azul/primario,
+        /// cancelar secundario). Enter acepta; Esc o cerrar cancelan.
+        /// Devuelve true solo si el usuario presionó el botón de aceptar.
+        /// </summary>
+        private bool DialogoApp(string titulo, string mensaje, string textoAceptar = "Aceptar", string textoCancelar = null)
+        {
+            bool acepto = false;
+            var dlg = new Window
+            {
+                Title = titulo,
+                Owner = this,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                SizeToContent = SizeToContent.WidthAndHeight,
+                ResizeMode = ResizeMode.NoResize,
+                ShowInTaskbar = false,
+                ShowActivated = true,
+                WindowStyle = WindowStyle.None,
+                AllowsTransparency = true,
+                Background = Brushes.Transparent,
+                Topmost = false
+            };
+
+            var btnAceptar = new Button
+            {
+                Content = textoAceptar,
+                IsDefault = true,
+                MinWidth = 96,
+                Margin = new Thickness(0, 0, 8, 0),
+                Padding = new Thickness(14, 7, 14, 7),
+                Cursor = Cursors.Hand,
+                Template = PlantillaBotonMac(true),
+                Foreground = Brushes.White
+            };
+            btnAceptar.Click += (_, __) => { acepto = true; dlg.Close(); };
+
+            var botones = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            botones.Children.Add(btnAceptar);
+
+            if (!string.IsNullOrEmpty(textoCancelar))
+            {
+                var btnCancelar = new Button
+                {
+                    Content = textoCancelar,
+                    IsCancel = true,
+                    MinWidth = 96,
+                    Padding = new Thickness(14, 7, 14, 7),
+                    Cursor = Cursors.Hand,
+                    Template = PlantillaBotonMac(false),
+                    Foreground = new SolidColorBrush(ColorTexto)
+                };
+                btnCancelar.Click += (_, __) => dlg.Close();
+                botones.Children.Add(btnCancelar);
+            }
+
+            var contenido = new StackPanel { Margin = new Thickness(4) };
+            contenido.Children.Add(new TextBlock
+            {
+                Text = titulo,
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x1D, 0x1D, 0x1F)),
+                Margin = new Thickness(0, 0, 0, 10)
+            });
+            contenido.Children.Add(new TextBlock
+            {
+                Text = mensaje,
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 13,
+                LineHeight = 19,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x3C, 0x3C, 0x43)),
+                MaxWidth = 400,
+                Margin = new Thickness(0, 0, 0, 18)
+            });
+            contenido.Children.Add(botones);
+
+            dlg.Content = new Border
+            {
+                Background = Brushes.White,
+                CornerRadius = new CornerRadius(12),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xE3, 0xE3, 0xE8)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(24, 20, 24, 20),
+                Child = contenido,
+                Effect = new System.Windows.Media.Effects.DropShadowEffect
+                {
+                    BlurRadius = 28,
+                    ShadowDepth = 3,
+                    Opacity = 0.30
+                }
+            };
+
+            dlg.KeyDown += (_, e) =>
+            {
+                if (e.Key == Key.Escape) { acepto = false; dlg.Close(); }
+            };
+
+            dlg.ShowDialog();
+            return acepto;
+        }
+
+        /// <summary>
+        /// Fija la duración estimada de la operación en curso (reinicia el
+        /// avance, muestra la barra y arranca el reloj). Se llama al arrancar
+        /// cada fase real de escaneo (en oficio, cada pasada).
+        /// </summary>
+        private void ProgresoEsperado(double segundos)
+        {
+            _segundosEsperados = Math.Max(2, segundos);
+            _inicioProgreso = DateTime.Now;
+            _progreso.Value = 0;
+            _progreso.Visibility = Visibility.Visible;
+            _timerProgreso.Start();
+        }
+
+        /// <summary>
+        /// Avance de la barra: proporción transcurrido/estimado, tope 95 % hasta
+        /// que la operación termina de verdad (entonces salta a 100 %).
+        /// </summary>
+        private void AvanzarProgresoEstimado()
+        {
+            if (!_ocupado) return;
+            double frac = (DateTime.Now - _inicioProgreso).TotalSeconds / _segundosEsperados;
+            double pct = Math.Min(95, 100.0 * frac);
+            if (pct > _progreso.Value) _progreso.Value = pct;
+        }
+
+        /// <summary>Oculta y detiene la barra mientras hay una pausa guiada
+        /// (diálogos del modo oficio): no debe avanzar si no se está escaneando.</summary>
+        private void PausarProgreso()
+        {
+            _timerProgreso.Stop();
+            _progreso.Visibility = Visibility.Collapsed;
+        }
+
+        /// <summary>
+        /// Duración estimada de un escaneo (clic → imagen lista), calibrada con
+        /// el DCP-T520W real sobre la cama completa: ≈6,8 s a 100 dpi, ≈12 s a
+        /// 300 dpi y ≈150 s a 1200 dpi. Los datos crecen con el cuadrado del dpi
+        /// (a 1200 dpi una página a color son ~430 MB crudos), por eso la curva
+        /// es cuadrática, no lineal. Se escala por la altura física escaneada.
+        /// </summary>
+        private static double EstimarSegundosEscaneo(int dpi, double anchoPulg, double altoPulg)
+        {
+            double baseSeg = 7.67 - 0.0203 * dpi + 0.0001157 * dpi * dpi;
+            return 0.6 + altoPulg / 11.69 * Math.Max(2.0, baseSeg);
+        }
 
         #endregion
     }
